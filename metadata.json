@@ -1,0 +1,6 @@
+{
+  "name": "KYVRA",
+  "description": "One Key. Every Intelligence. Personal AI Ecosystem with four specialized workspaces (ENG, CODE, BIZ, RESEARCH), centralized 20-slot AI Gateway, smart routing, and real-time analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
