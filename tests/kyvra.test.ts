@@ -26,18 +26,18 @@ describe('KYVRA Security & Access Authentication', () => {
     expect(verifyHashedKey('wrong-pass', hash)).toBe(false);
   });
 
-  it('mints, verifies, rejects tampered, and revokes HMAC session tokens', () => {
-    const session = mintSessionToken(PRIMARY_USER_ID, 'CODE');
-    const verified = verifySessionToken(session.token);
+  it('mints, verifies, rejects tampered, and revokes HMAC session tokens', async () => {
+    const session = await mintSessionToken(PRIMARY_USER_ID, 'CODE');
+    const verified = await verifySessionToken(session.token);
     expect(verified).not.toBeNull();
     expect(verified?.userId).toBe(PRIMARY_USER_ID);
     expect(verified?.targetWorkspace).toBe('CODE');
 
     const tampered = session.token.slice(0, -3) + 'xxx';
-    expect(verifySessionToken(tampered)).toBeNull();
+    expect(await verifySessionToken(tampered)).toBeNull();
 
-    revokeSessionToken(verified!.tokenId);
-    expect(verifySessionToken(session.token)).toBeNull();
+    await revokeSessionToken(verified!.tokenId);
+    expect(await verifySessionToken(session.token)).toBeNull();
   });
 });
 
@@ -78,7 +78,7 @@ describe('KYVRA Smart AI Task Router & Error Classification', () => {
 });
 
 describe('KYVRA 2.0 Database Schema, Isolation, Branching & Intelligence Tables', () => {
-  it('creates all 27 relational tables and seeds 4 workspaces + 20 model slots', () => {
+  it('creates all 28 relational tables and seeds 4 workspaces + 20 model slots', () => {
     const tables = db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
       .all() as Array<{ name: string }>;
@@ -88,6 +88,7 @@ describe('KYVRA 2.0 Database Schema, Isolation, Branching & Intelligence Tables'
       'profiles',
       'workspaces',
       'access_credentials',
+      'user_sessions',
       'conversations',
       'messages',
       'projects',
@@ -217,7 +218,7 @@ describe('KYVRA 2.0 Database Schema, Isolation, Branching & Intelligence Tables'
     expect(afterCascade).toBeUndefined();
   });
 
-  it('persists real notifications only when notifications_enabled is 1', () => {
+  it('persists real notifications only when notifications_enabled is 1', async () => {
     const titlePrefix = `TestNotif-${uid()}`;
     const original = db
       .prepare('SELECT notifications_enabled FROM user_settings WHERE user_id = ?')
@@ -225,7 +226,7 @@ describe('KYVRA 2.0 Database Schema, Isolation, Branching & Intelligence Tables'
 
     try {
       db.prepare('UPDATE user_settings SET notifications_enabled = 1 WHERE user_id = ?').run(PRIMARY_USER_ID);
-      createNotification({
+      await createNotification({
         userId: PRIMARY_USER_ID,
         workspaceId: 'CODE',
         type: 'task_completed',
@@ -239,7 +240,7 @@ describe('KYVRA 2.0 Database Schema, Isolation, Branching & Intelligence Tables'
       expect(enabledRow).toBeDefined();
 
       db.prepare('UPDATE user_settings SET notifications_enabled = 0 WHERE user_id = ?').run(PRIMARY_USER_ID);
-      createNotification({
+      await createNotification({
         userId: PRIMARY_USER_ID,
         workspaceId: 'CODE',
         type: 'task_completed',

@@ -1,4 +1,5 @@
-import { db, uid, type WorkspaceId } from './db.js';
+import type { WorkspaceId } from './db.js';
+import { store } from './store.js';
 
 export type NotificationType =
   | 'provider_down'
@@ -9,35 +10,28 @@ export type NotificationType =
   | 'agent_completed'
   | 'usage_threshold';
 
-export function createNotification(params: {
+export async function createNotification(params: {
   userId: string;
   workspaceId?: WorkspaceId | null;
   type: NotificationType;
   title: string;
   message: string;
   linkPath?: string | null;
-}): void {
+}): Promise<void> {
   try {
-    const settings = db
-      .prepare('SELECT notifications_enabled FROM user_settings WHERE user_id = ?')
-      .get(params.userId) as { notifications_enabled: number } | undefined;
-
+    const settings = await store.getUserSettings(params.userId);
     if (settings && settings.notifications_enabled === 0) {
       return;
     }
 
-    db.prepare(
-      `INSERT INTO notifications (id, user_id, workspace_id, type, title, message, link_path, is_read)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
-    ).run(
-      uid(),
-      params.userId,
-      params.workspaceId ?? null,
-      params.type,
-      params.title.slice(0, 160),
-      params.message.slice(0, 500),
-      params.linkPath ?? null,
-    );
+    await store.insertNotification({
+      userId: params.userId,
+      workspaceId: params.workspaceId ?? null,
+      type: params.type,
+      title: params.title.slice(0, 160),
+      message: params.message.slice(0, 500),
+      linkPath: params.linkPath ?? null,
+    });
   } catch {
     // Non-blocking notification persistence
   }

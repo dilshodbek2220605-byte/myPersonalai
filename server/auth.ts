@@ -1,11 +1,63 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
-import { db, PRIMARY_USER_ID, uid, type WorkspaceId } from './db.js';
+import { PRIMARY_USER_ID, type WorkspaceId } from './db.js';
+import { store } from './store.js';
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
-const SESSION_SECRET = process.env.KYVRA_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const DEV_SECRET_PATH = path.resolve(process.cwd(), 'data', '.kyvra-session-secret');
 
-const revokedTokens = new Set<string>();
+let cachedSessionSecret: string | null = null;
+let warnedDevSecret = false;
+
+export function getSessionSecret(): string {
+  const envSecret = process.env.KYVRA_SESSION_SECRET?.trim();
+  if (envSecret && envSecret.length >= 16) {
+    return envSecret;
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'KYVRA_SESSION_SECRET (minimum 16 characters) is required when NODE_ENV=production.',
+    );
+  }
+
+  if (cachedSessionSecret) {
+    return cachedSessionSecret;
+  }
+
+  const dir = path.dirname(DEV_SECRET_PATH);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  if (fs.existsSync(DEV_SECRET_PATH)) {
+    const existing = fs.readFileSync(DEV_SECRET_PATH, 'utf8').trim();
+    if (existing.length >= 32) {
+      cachedSessionSecret = existing;
+      if (!warnedDevSecret) {
+        warnedDevSecret = true;
+        console.warn(
+          '[auth] KYVRA_SESSION_SECRET is unset; using persisted development secret at data/.kyvra-session-secret.',
+        );
+      }
+      return cachedSessionSecret;
+    }
+  }
+
+  const generated = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(DEV_SECRET_PATH, generated, { mode: 0o600 });
+  cachedSessionSecret = generated;
+  if (!warnedDevSecret) {
+    warnedDevSecret = true;
+    console.warn(
+      '[auth] KYVRA_SESSION_SECRET is unset; generated persistent development secret at data/.kyvra-session-secret.',
+    );
+  }
+  return cachedSessionSecret;
+}
+
 const loginAttempts = new Map<string, { count: number; windowStart: number }>();
 
 export interface AuthContext {
@@ -49,28 +101,29 @@ function timingSafeComparePlaintext(a: string, b: string): boolean {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-export function getAuthBootstrapStatus(): {
+export async function getAuthBootstrapStatus(): Promise<{
   requiresSetup: boolean;
   envKeyConfigured: boolean;
-} {
+}> {
   const envKey = process.env.KYVRA_ACCESS_KEY?.trim();
   if (envKey) {
     return { requiresSetup: false, envKeyConfigured: true };
   }
-  const row = db
-    .prepare('SELECT COUNT(*) as cnt FROM access_credentials WHERE user_id = ? AND is_active = 1')
-    .get(PRIMARY_USER_ID) as { cnt: number };
+  const count = await store.getActiveCredentialCount(PRIMARY_USER_ID);
   return {
-    requiresSetup: row.cnt === 0,
+    requiresSetup: count === 0,
     envKeyConfigured: false,
   };
 }
 
-export function createInitialMasterKey(rawKey: string, defaultWorkspace: WorkspaceId = 'ENG'): {
+export async function createInitialMasterKey(
+  rawKey: string,
+  defaultWorkspace: WorkspaceId = 'ENG',
+): Promise<{
   ok: boolean;
   error?: string;
-} {
-  const status = getAuthBootstrapStatus();
+}> {
+  const status = await getAuthBootstrapStatus();
   if (!status.requiresSetup) {
     return { ok: false, error: 'Master access key has already been configured.' };
   }
@@ -79,33 +132,30 @@ export function createInitialMasterKey(rawKey: string, defaultWorkspace: Workspa
   }
 
   const keyHash = hashAccessKey(rawKey.trim());
-  db.prepare(
-    `INSERT INTO access_credentials (id, user_id, label, key_hash, target_workspace, is_active)
-     VALUES (?, ?, ?, ?, ?, 1)`,
-  ).run(uid(), PRIMARY_USER_ID, 'Master Access Key', keyHash, defaultWorkspace);
+  await store.createCredential({
+    userId: PRIMARY_USER_ID,
+    label: 'Master Access Key',
+    keyHash,
+    targetWorkspace: defaultWorkspace,
+  });
 
-  db.prepare(`UPDATE profiles SET default_workspace = ?, updated_at = datetime('now') WHERE id = ?`).run(
-    defaultWorkspace,
-    PRIMARY_USER_ID,
-  );
+  await store.updateProfile(PRIMARY_USER_ID, { default_workspace: defaultWorkspace });
 
   return { ok: true };
 }
 
-export function validateCredential(rawKey: string): {
+export async function validateCredential(rawKey: string): Promise<{
   valid: boolean;
   userId?: string;
   targetWorkspace?: WorkspaceId;
   credentialId?: string;
-} {
+}> {
   const trimmed = rawKey.trim();
   if (!trimmed) {
     return { valid: false };
   }
 
-  const profile = db
-    .prepare('SELECT id, default_workspace FROM profiles WHERE id = ?')
-    .get(PRIMARY_USER_ID) as { id: string; default_workspace: WorkspaceId } | undefined;
+  const profile = await store.getProfile(PRIMARY_USER_ID);
   const fallbackWs: WorkspaceId = profile?.default_workspace || 'ENG';
 
   // Server env master key always overrides if configured
@@ -114,26 +164,14 @@ export function validateCredential(rawKey: string): {
     return { valid: true, userId: PRIMARY_USER_ID, targetWorkspace: fallbackWs };
   }
 
-  const credentials = db
-    .prepare(
-      `SELECT id, user_id, key_hash, target_workspace, expires_at
-       FROM access_credentials
-       WHERE is_active = 1`,
-    )
-    .all() as Array<{
-    id: string;
-    user_id: string;
-    key_hash: string;
-    target_workspace: WorkspaceId | null;
-    expires_at: string | null;
-  }>;
+  const credentials = await store.getActiveCredentials();
 
   for (const cred of credentials) {
     if (cred.expires_at && new Date(cred.expires_at).getTime() < Date.now()) {
       continue;
     }
     if (verifyHashedKey(trimmed, cred.key_hash)) {
-      db.prepare(`UPDATE access_credentials SET last_used_at = datetime('now') WHERE id = ?`).run(cred.id);
+      await store.touchCredentialLastUsed(cred.id);
       return {
         valid: true,
         userId: cred.user_id,
@@ -146,30 +184,51 @@ export function validateCredential(rawKey: string): {
   return { valid: false };
 }
 
-export function mintSessionToken(userId: string, targetWorkspace: WorkspaceId | null): {
+export async function mintSessionToken(
+  userId: string,
+  targetWorkspace: WorkspaceId | null,
+): Promise<{
   token: string;
   expiresAt: number;
-} {
+  tokenId: string;
+}> {
+  const secret = getSessionSecret();
   const expiresAt = Date.now() + SESSION_TTL_MS;
+  const jti = crypto.randomUUID();
   const payload = {
     sub: userId,
     ws: targetWorkspace,
     exp: expiresAt,
-    jti: crypto.randomUUID(),
+    jti,
   };
+
+  await store.createUserSession({
+    jti,
+    userId,
+    targetWorkspace,
+    expiresAtIso: new Date(expiresAt).toISOString(),
+  });
+
+  // Opportunistic expired session cleanup
+  store.purgeExpiredUserSessions().catch(() => {
+    // Non-blocking cleanup
+  });
+
   const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payloadB64).digest('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
   return {
     token: `${payloadB64}.${sig}`,
     expiresAt,
+    tokenId: jti,
   };
 }
 
-export function verifySessionToken(token: string): AuthContext | null {
+export async function verifySessionToken(token: string): Promise<AuthContext | null> {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payloadB64, sig] = parts;
-  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payloadB64).digest('base64url');
+  const secret = getSessionSecret();
+  const expectedSig = crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
 
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
@@ -184,12 +243,18 @@ export function verifySessionToken(token: string): AuthContext | null {
       exp: number;
       jti: string;
     };
-    if (!parsed.sub || !parsed.exp || parsed.exp < Date.now()) {
+    if (!parsed.sub || !parsed.exp || !parsed.jti || parsed.exp < Date.now()) {
       return null;
     }
-    if (revokedTokens.has(parsed.jti)) {
+
+    const dbSession = await store.getUserSession(parsed.jti);
+    if (!dbSession || dbSession.revoked_at) {
       return null;
     }
+    if (new Date(dbSession.expires_at).getTime() < Date.now()) {
+      return null;
+    }
+
     return {
       userId: parsed.sub,
       targetWorkspace: parsed.ws,
@@ -201,16 +266,24 @@ export function verifySessionToken(token: string): AuthContext | null {
   }
 }
 
-export function revokeSessionToken(tokenId: string): void {
-  revokedTokens.add(tokenId);
+export async function revokeSessionToken(tokenId: string): Promise<void> {
+  await store.revokeUserSession(tokenId);
 }
 
 export function authRateLimit(req: Request, res: Response, next: NextFunction): void {
   const ip = req.ip || 'unknown';
   const now = Date.now();
   const windowMs = 5 * 60 * 1000;
-  const record = loginAttempts.get(ip);
 
+  if (loginAttempts.size > 500) {
+    for (const [k, v] of loginAttempts.entries()) {
+      if (now - v.windowStart > windowMs) {
+        loginAttempts.delete(k);
+      }
+    }
+  }
+
+  const record = loginAttempts.get(ip);
   if (!record || now - record.windowStart > windowMs) {
     loginAttempts.set(ip, { count: 1, windowStart: now });
     next();
@@ -218,7 +291,11 @@ export function authRateLimit(req: Request, res: Response, next: NextFunction): 
   }
 
   if (record.count >= 20) {
-    res.status(429).json({ error: 'Too many authentication attempts. Please wait a few minutes and try again.' });
+    const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - record.windowStart)) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    res.status(429).json({
+      error: 'Too many authentication attempts. Please wait a few minutes and try again.',
+    });
     return;
   }
 
@@ -226,7 +303,7 @@ export function authRateLimit(req: Request, res: Response, next: NextFunction): 
   next();
 }
 
-export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Authentication required.' });
@@ -234,12 +311,16 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   }
 
   const token = header.slice(7).trim();
-  const ctx = verifySessionToken(token);
-  if (!ctx) {
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-    return;
-  }
+  try {
+    const ctx = await verifySessionToken(token);
+    if (!ctx) {
+      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      return;
+    }
 
-  req.auth = ctx;
-  next();
+    req.auth = ctx;
+    next();
+  } catch (err) {
+    next(err);
+  }
 }

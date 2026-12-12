@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { db, uid, type ModelGroupId, type WorkspaceId } from './db.js';
+import type { ModelGroupId, WorkspaceId } from './db.js';
 import { createNotification } from './notifications.js';
+import { store } from './store.js';
 
 export interface ProviderRow {
   id: string;
@@ -110,7 +111,8 @@ export function classifyTaskComplexity(
   const trimmed = prompt.trim();
   const lower = trimmed.toLowerCase();
 
-  const simpleGreetingRe = /^(hi|hello|hey|salom|assalomu|good morning|good evening|thanks|thank you|ok|how are you)[!.?\s]*$/i;
+  const simpleGreetingRe =
+    /^(hi|hello|hey|salom|assalomu|good morning|good evening|thanks|thank you|ok|how are you)[!.?\s]*$/i;
   if (simpleGreetingRe.test(trimmed)) {
     return {
       group: 'FAST',
@@ -153,36 +155,25 @@ export function isProviderSecretConfigured(secretEnvVar: string): boolean {
   return Boolean(process.env[secretEnvVar]?.trim());
 }
 
-export function getCandidateModels(
+export async function getCandidateModels(
   group: ModelGroupId,
   workspaceId: WorkspaceId,
   userId: string,
   preferredModelId?: string,
-): Array<ModelSlotRow & { provider_name: string; adapter_type: ProviderRow['adapter_type']; endpoint_url: string; secret_env_var: string }> {
-  const rows = db
-    .prepare(
-      `SELECT m.*, p.name as provider_name, p.adapter_type, p.endpoint_url, p.secret_env_var
-       FROM models m
-       JOIN providers p ON p.id = m.provider_id
-       WHERE m.group_id = ? AND m.is_enabled = 1 AND p.is_enabled = 1
-       ORDER BY m.priority ASC, m.slot_number ASC`,
-    )
-    .all(group) as Array<
+): Promise<
+  Array<
     ModelSlotRow & {
       provider_name: string;
       adapter_type: ProviderRow['adapter_type'];
       endpoint_url: string;
       secret_env_var: string;
     }
-  >;
-
-  const wsPref = db
-    .prepare(
-      `SELECT preferred_power_model_id, preferred_fast_model_id FROM workspace_models WHERE user_id = ? AND workspace_id = ?`,
-    )
-    .get(userId, workspaceId) as
+  >
+> {
+  const rows = await store.listModelsForGroup(group);
+  const wsPref = (await store.getWorkspaceModel(userId, workspaceId)) as
     | { preferred_power_model_id: string | null; preferred_fast_model_id: string | null }
-    | undefined;
+    | null;
 
   const targetPreferredId =
     preferredModelId || (group === 'POWER' ? wsPref?.preferred_power_model_id : wsPref?.preferred_fast_model_id);
@@ -229,7 +220,19 @@ function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
-function recordUsageAndHealth(params: {
+function resolveEndpointUrl(endpointUrl: string): string {
+  if (!endpointUrl.includes('{account_id}')) return endpointUrl;
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  if (!accountId) {
+    throw new NonRetryableProviderError(
+      'CLOUDFLARE_ACCOUNT_ID is not configured in server environment.',
+      400,
+    );
+  }
+  return endpointUrl.replace('{account_id}', accountId);
+}
+
+async function recordUsageAndHealth(params: {
   userId: string;
   workspaceId: WorkspaceId;
   providerId: string;
@@ -244,98 +247,69 @@ function recordUsageAndHealth(params: {
   inputCostPer1m: number;
   outputCostPer1m: number;
   errorMessage?: string;
-}): number {
+}): Promise<number> {
   const estimatedCost =
     (params.inputTokens / 1_000_000) * params.inputCostPer1m +
     (params.outputTokens / 1_000_000) * params.outputCostPer1m;
 
-  db.prepare(
-    `INSERT INTO usage_logs
-     (id, user_id, workspace_id, provider_id, model_id, group_id, task_type, status, fallback_from_model, input_tokens, output_tokens, latency_ms, estimated_cost_usd, error_message)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    uid(),
-    params.userId,
-    params.workspaceId,
-    params.providerId,
-    params.modelIdentifier,
-    params.group,
-    params.taskType,
-    params.status,
-    params.fallbackFrom || null,
-    params.inputTokens,
-    params.outputTokens,
-    params.latencyMs,
-    estimatedCost,
-    params.errorMessage || null,
-  );
+  await store.insertUsageLog({
+    userId: params.userId,
+    workspaceId: params.workspaceId,
+    providerId: params.providerId,
+    modelId: params.modelIdentifier,
+    groupId: params.group,
+    taskType: params.taskType,
+    status: params.status,
+    fallbackFromModel: params.fallbackFrom || null,
+    inputTokens: params.inputTokens,
+    outputTokens: params.outputTokens,
+    latencyMs: params.latencyMs,
+    costUsd: estimatedCost,
+    errorMessage: params.errorMessage || null,
+  });
 
   const day = new Date().toISOString().slice(0, 10);
-  db.prepare(
-    `INSERT INTO analytics_daily (id, user_id, day, workspace_id, provider_id, requests_count, error_count, fallback_count, input_tokens, output_tokens, total_latency_ms, estimated_cost_usd)
-     VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(user_id, day, workspace_id, provider_id) DO UPDATE SET
-       requests_count = requests_count + 1,
-       error_count = error_count + excluded.error_count,
-       fallback_count = fallback_count + excluded.fallback_count,
-       input_tokens = input_tokens + excluded.input_tokens,
-       output_tokens = output_tokens + excluded.output_tokens,
-       total_latency_ms = total_latency_ms + excluded.total_latency_ms,
-       estimated_cost_usd = estimated_cost_usd + excluded.estimated_cost_usd`,
-  ).run(
-    uid(),
-    params.userId,
+  await store.recordDailyAnalytics({
+    userId: params.userId,
     day,
-    params.workspaceId,
-    params.providerId,
-    params.status === 'error' ? 1 : 0,
-    params.status === 'fallback' ? 1 : 0,
-    params.inputTokens,
-    params.outputTokens,
-    params.latencyMs,
-    estimatedCost,
-  );
+    workspaceId: params.workspaceId,
+    providerId: params.providerId,
+    isError: params.status === 'error',
+    isFallback: params.status === 'fallback',
+    inputTokens: params.inputTokens,
+    outputTokens: params.outputTokens,
+    latencyMs: params.latencyMs,
+    costUsd: estimatedCost,
+  });
 
-  const prevHealth = db
-    .prepare('SELECT status FROM provider_health WHERE provider_id = ?')
-    .get(params.providerId) as { status: string } | undefined;
+  const [prevHealth, providerRow, outcomes] = await Promise.all([
+    store.getProviderHealth(params.providerId),
+    store.getProvider(params.providerId),
+    store.getProviderRecentOutcomes(params.providerId, 50),
+  ]);
 
-  const providerRow = db
-    .prepare('SELECT name FROM providers WHERE id = ?')
-    .get(params.providerId) as { name: string } | undefined;
   const providerName = providerRow?.name || params.providerId;
-
-  const stats = db
-    .prepare(
-      `SELECT COUNT(*) as total,
-              SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as errors,
-              AVG(latency_ms) as avg_latency
-       FROM usage_logs WHERE provider_id = ?`,
-    )
-    .get(params.providerId) as { total: number; errors: number; avg_latency: number | null };
-
-  const errorRate = stats.total > 0 ? Number(((stats.errors / stats.total) * 100).toFixed(2)) : 0;
+  const total = outcomes.length;
+  const errorsCount = outcomes.filter((o) => o.status === 'error').length;
+  const avgLatency =
+    total > 0
+      ? Math.round(outcomes.reduce((acc, o) => acc + o.latency_ms, 0) / total)
+      : params.latencyMs;
+  const errorRate = total > 0 ? Number(((errorsCount / total) * 100).toFixed(2)) : 0;
   const healthStatus =
-    params.status === 'error'
-      ? errorRate > 50
-        ? 'down'
-        : 'degraded'
-      : 'healthy';
+    params.status === 'error' ? (errorRate > 50 ? 'down' : 'degraded') : 'healthy';
+  const nowIso = new Date().toISOString();
 
   if (params.status === 'error') {
-    db.prepare(
-      `UPDATE provider_health
-       SET status = ?, last_health_check = datetime('now'), last_error = ?, avg_latency_ms = ?, error_rate = ?, updated_at = datetime('now')
-       WHERE provider_id = ?`,
-    ).run(
-      healthStatus,
-      params.errorMessage || 'Provider error',
-      Math.round(stats.avg_latency || params.latencyMs),
-      errorRate,
-      params.providerId,
-    );
+    await store.upsertProviderHealth(params.providerId, {
+      status: healthStatus,
+      last_health_check: nowIso,
+      last_error: params.errorMessage || 'Provider error',
+      avg_latency_ms: avgLatency,
+      error_rate: errorRate,
+    });
     if (healthStatus === 'down' && prevHealth?.status !== 'down') {
-      createNotification({
+      await createNotification({
         userId: params.userId,
         workspaceId: params.workspaceId,
         type: 'provider_down',
@@ -345,23 +319,21 @@ function recordUsageAndHealth(params: {
       });
     }
   } else {
-    db.prepare(
-      `UPDATE provider_health
-       SET status = ?, last_health_check = datetime('now'), last_successful_request = datetime('now'), last_error = NULL, avg_latency_ms = ?, error_rate = ?, updated_at = datetime('now')
-       WHERE provider_id = ?`,
-    ).run(
-      healthStatus,
-      Math.round(stats.avg_latency || params.latencyMs),
-      errorRate,
-      params.providerId,
-    );
+    await store.upsertProviderHealth(params.providerId, {
+      status: healthStatus,
+      last_health_check: nowIso,
+      last_successful_request: nowIso,
+      last_error: null,
+      avg_latency_ms: avgLatency,
+      error_rate: errorRate,
+    });
     if (prevHealth && (prevHealth.status === 'down' || prevHealth.status === 'degraded')) {
-      createNotification({
+      await createNotification({
         userId: params.userId,
         workspaceId: params.workspaceId,
         type: 'provider_reconnected',
         title: `${providerName} reconnected`,
-        message: `Provider recovered (${Math.round(stats.avg_latency || params.latencyMs)}ms avg latency).`,
+        message: `Provider recovered (${avgLatency}ms avg latency).`,
         linkPath: '/gateway',
       });
     }
@@ -413,7 +385,11 @@ async function callGeminiStream(
   };
 
   // Apply thinkingLevel for Gemini 4 models (never thinkingBudget, never temperature/topP)
-  if (modelIdentifier === 'gemini-4-neon' || modelIdentifier === 'gemini-4-carbon' || modelIdentifier === 'gemini-4-hydrogen') {
+  if (
+    modelIdentifier === 'gemini-4-neon' ||
+    modelIdentifier === 'gemini-4-carbon' ||
+    modelIdentifier === 'gemini-4-hydrogen'
+  ) {
     config.thinkingConfig = {
       thinkingLevel: group === 'POWER' ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
     };
@@ -470,9 +446,7 @@ async function callOpenAICompatibleStream(
   signal: AbortSignal | undefined,
   onChunk: (text: string) => void,
 ): Promise<{ text: string; inputTokens: number; outputTokens: number }> {
-  const resolvedEndpoint = endpointUrl.includes('{account_id}')
-    ? endpointUrl.replace('{account_id}', process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || '')
-    : endpointUrl;
+  const resolvedEndpoint = resolveEndpointUrl(endpointUrl);
 
   const messages = [
     { role: 'system', content: systemPrompt },
@@ -636,46 +610,43 @@ export async function executeGatewayStream(params: StreamGatewayParams): Promise
     params.hasAttachments,
   );
 
-  // Enforce budget & daily request limits
-  const settings = db
-    .prepare('SELECT daily_request_limit, daily_token_limit, monthly_budget_usd, auto_fallback FROM user_settings WHERE user_id = ?')
-    .get(params.userId) as
-    | { daily_request_limit: number; daily_token_limit: number; monthly_budget_usd: number; auto_fallback: number }
-    | undefined;
-
+  // Enforce budget & daily request limits via primary store
+  const settings = await store.getUserSettings(params.userId);
   const today = new Date().toISOString().slice(0, 10);
-  const todayStats = db
-    .prepare(
-      `SELECT COALESCE(SUM(requests_count), 0) as reqs, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens
-       FROM analytics_daily WHERE user_id = ? AND day = ?`,
-    )
-    .get(params.userId, today) as { reqs: number; tokens: number };
+  const todayStats = await store.getTodayUsageTotals(params.userId, today);
 
-  if (settings && todayStats.reqs >= settings.daily_request_limit) {
-    throw new Error(`Daily request limit (${settings.daily_request_limit}) reached. Adjust limits in Settings.`);
+  if (settings && todayStats.requests >= settings.daily_request_limit) {
+    throw new Error(
+      `Daily request limit (${settings.daily_request_limit}) reached. Adjust limits in Settings.`,
+    );
   }
   if (settings && todayStats.tokens >= settings.daily_token_limit) {
-    throw new Error(`Daily token budget (${settings.daily_token_limit}) reached. Adjust limits in Settings.`);
+    throw new Error(
+      `Daily token budget (${settings.daily_token_limit}) reached. Adjust limits in Settings.`,
+    );
   }
-  if (settings && settings.daily_request_limit > 0 && todayStats.reqs >= Math.floor(settings.daily_request_limit * 0.85)) {
-    const existingThreshold = db
-      .prepare(
-        `SELECT id FROM notifications WHERE user_id = ? AND type = 'usage_threshold' AND substr(created_at, 1, 10) = ? LIMIT 1`,
-      )
-      .get(params.userId, today);
-    if (!existingThreshold) {
-      createNotification({
+  if (
+    settings &&
+    settings.daily_request_limit > 0 &&
+    todayStats.requests >= Math.floor(settings.daily_request_limit * 0.85)
+  ) {
+    const existingNotifs = await store.listNotifications(params.userId, 'all', 25);
+    const hasTodayThreshold = existingNotifs.notifications.some(
+      (n) => n.type === 'usage_threshold' && n.created_at.slice(0, 10) === today,
+    );
+    if (!hasTodayThreshold) {
+      await createNotification({
         userId: params.userId,
         workspaceId: params.workspaceId,
         type: 'usage_threshold',
         title: 'Daily request threshold reached (85%)',
-        message: `You have used ${todayStats.reqs} of ${settings.daily_request_limit} daily requests.`,
+        message: `You have used ${todayStats.requests} of ${settings.daily_request_limit} daily requests.`,
         linkPath: '/analytics',
       });
     }
   }
 
-  const candidates = getCandidateModels(
+  const candidates = await getCandidateModels(
     decision.group,
     params.workspaceId,
     params.userId,
@@ -709,8 +680,15 @@ export async function executeGatewayStream(params: StreamGatewayParams): Promise
       fallbackFrom,
     });
 
-    // Retry transient network/5xx up to 1 retry with exponential backoff; never retry 4xx auth/invalid errors
+    // Retry transient network/5xx up to 1 retry with backoff ONLY if zero chunks were emitted yet
     let attemptError: unknown = null;
+    let emittedAnyChunk = false;
+
+    const trackedOnChunk = (chunkText: string) => {
+      emittedAnyChunk = true;
+      params.onChunk(chunkText);
+    };
+
     for (let retry = 0; retry < 2; retry++) {
       try {
         let out: { text: string; inputTokens: number; outputTokens: number };
@@ -724,7 +702,7 @@ export async function executeGatewayStream(params: StreamGatewayParams): Promise
             params.prompt,
             params.imageAttachments,
             params.signal,
-            params.onChunk,
+            trackedOnChunk,
           );
         } else if (candidate.adapter_type === 'cohere') {
           out = await callCohereStream(
@@ -735,7 +713,7 @@ export async function executeGatewayStream(params: StreamGatewayParams): Promise
             params.history,
             params.prompt,
             params.signal,
-            params.onChunk,
+            trackedOnChunk,
           );
         } else {
           out = await callOpenAICompatibleStream(
@@ -746,12 +724,12 @@ export async function executeGatewayStream(params: StreamGatewayParams): Promise
             params.history,
             params.prompt,
             params.signal,
-            params.onChunk,
+            trackedOnChunk,
           );
         }
 
         const latencyMs = Date.now() - startMs;
-        const estimatedCostUsd = recordUsageAndHealth({
+        const estimatedCostUsd = await recordUsageAndHealth({
           userId: params.userId,
           workspaceId: params.workspaceId,
           providerId: candidate.provider_id,
@@ -785,7 +763,10 @@ export async function executeGatewayStream(params: StreamGatewayParams): Promise
           if (err.statusCode === 499) {
             throw err;
           }
-          break; // Do not retry auth or invalid request errors
+          break;
+        }
+        if (emittedAnyChunk) {
+          break;
         }
         if (retry === 0 && !params.signal?.aborted) {
           await new Promise((r) => setTimeout(r, 350));
@@ -797,7 +778,7 @@ export async function executeGatewayStream(params: StreamGatewayParams): Promise
     const errMsg = attemptError instanceof Error ? attemptError.message : String(attemptError);
     errors.push(`${candidate.provider_name} (${candidate.model_identifier}): ${errMsg}`);
 
-    recordUsageAndHealth({
+    await recordUsageAndHealth({
       userId: params.userId,
       workspaceId: params.workspaceId,
       providerId: candidate.provider_id,
@@ -812,6 +793,10 @@ export async function executeGatewayStream(params: StreamGatewayParams): Promise
       outputCostPer1m: 0,
       errorMessage: errMsg,
     });
+
+    if (emittedAnyChunk) {
+      throw new Error(`Stream interrupted on ${candidate.provider_name}: ${errMsg}`);
+    }
 
     if (!fallbackFrom) {
       fallbackFrom = candidate.model_identifier;
@@ -850,18 +835,20 @@ export async function testProviderConnection(providerId: string): Promise<{
   message: string;
   quotaStatus: string;
 }> {
-  const provider = db.prepare('SELECT * FROM providers WHERE id = ?').get(providerId) as ProviderRow | undefined;
+  const provider = await store.getProvider(providerId);
   if (!provider) {
     throw new Error('Provider not found.');
   }
 
   const secret = process.env[provider.secret_env_var]?.trim();
+  const nowIso = new Date().toISOString();
   if (!secret) {
-    db.prepare(
-      `UPDATE provider_health
-       SET status = 'awaiting_credentials', last_health_check = datetime('now'), last_error = ?, quota_status = 'Quota information unavailable.', updated_at = datetime('now')
-       WHERE provider_id = ?`,
-    ).run(`Secret ${provider.secret_env_var} is not configured in server environment.`, provider.id);
+    await store.upsertProviderHealth(provider.id, {
+      status: 'awaiting_credentials',
+      last_health_check: nowIso,
+      last_error: `Secret ${provider.secret_env_var} is not configured in server environment.`,
+      quota_status: 'Quota information unavailable.',
+    });
 
     return {
       status: 'awaiting_credentials',
@@ -884,12 +871,9 @@ export async function testProviderConnection(providerId: string): Promise<{
         config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
       });
     } else {
-      const endpoint = provider.endpoint_url.includes('{account_id}')
-        ? provider.endpoint_url.replace('{account_id}', process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || '')
-        : provider.endpoint_url;
-      const modelRow = db
-        .prepare('SELECT model_identifier FROM models WHERE provider_id = ? AND is_enabled = 1 ORDER BY priority ASC LIMIT 1')
-        .get(provider.id) as { model_identifier: string } | undefined;
+      const endpoint = resolveEndpointUrl(provider.endpoint_url);
+      const allModels = await store.listModels();
+      const modelRow = allModels.find((m) => m.provider_id === provider.id && m.is_enabled === 1);
 
       const resp = await fetch(endpoint, {
         method: 'POST',
@@ -911,11 +895,14 @@ export async function testProviderConnection(providerId: string): Promise<{
     }
 
     const latencyMs = Date.now() - start;
-    db.prepare(
-      `UPDATE provider_health
-       SET status = 'healthy', last_health_check = datetime('now'), last_successful_request = datetime('now'), last_error = NULL, avg_latency_ms = ?, quota_status = 'Quota information unavailable.', updated_at = datetime('now')
-       WHERE provider_id = ?`,
-    ).run(latencyMs, provider.id);
+    await store.upsertProviderHealth(provider.id, {
+      status: 'healthy',
+      last_health_check: new Date().toISOString(),
+      last_successful_request: new Date().toISOString(),
+      last_error: null,
+      avg_latency_ms: latencyMs,
+      quota_status: 'Quota information unavailable.',
+    });
 
     return {
       status: 'healthy',
@@ -926,11 +913,12 @@ export async function testProviderConnection(providerId: string): Promise<{
   } catch (err) {
     const latencyMs = Date.now() - start;
     const msg = err instanceof Error ? err.message : 'Connection failed';
-    db.prepare(
-      `UPDATE provider_health
-       SET status = 'down', last_health_check = datetime('now'), last_error = ?, avg_latency_ms = ?, updated_at = datetime('now')
-       WHERE provider_id = ?`,
-    ).run(msg, latencyMs, provider.id);
+    await store.upsertProviderHealth(provider.id, {
+      status: 'down',
+      last_health_check: new Date().toISOString(),
+      last_error: msg,
+      avg_latency_ms: latencyMs,
+    });
 
     return {
       status: 'down',

@@ -805,7 +805,7 @@ export const SettingsView: React.FC<{ onOpenGateway: () => void }> = ({ onOpenGa
             </p>
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div className="text-[11px] font-mono text-[var(--ws-text-muted)]">
-                Migrations: 001_kyvra_schema.sql, 002_kyvra_realtime_and_indexes.sql, 003_kyvra_2_features.sql
+                Migrations: 001_kyvra_schema.sql, 002_kyvra_realtime_and_indexes.sql, 003_kyvra_2_features.sql, 004_kyvra_primary_postgres.sql
               </div>
               <button
                 type="button"

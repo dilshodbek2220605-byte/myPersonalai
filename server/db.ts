@@ -401,6 +401,15 @@ export function initDatabase(): void {
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS user_sessions (
+      jti TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+      target_workspace TEXT CHECK (target_workspace IN ('ENG', 'CODE', 'BIZ', 'RESEARCH') OR target_workspace IS NULL),
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_conversations_user_ws ON conversations(user_id, workspace_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_tasks_user_ws ON tasks(user_id, workspace_id, status);
@@ -414,6 +423,7 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_snippets_user ON code_snippets(user_id, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_ws_notes_user_ws ON workspace_notes(user_id, workspace_id, note_type);
     CREATE INDEX IF NOT EXISTS idx_research_sources_user ON research_sources(user_id, collection_id);
+    CREATE INDEX IF NOT EXISTS idx_user_sessions_user_exp ON user_sessions(user_id, expires_at DESC);
   `);
 
   ensureColumn('conversations', 'folder_name', 'TEXT');
